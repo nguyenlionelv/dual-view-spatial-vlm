@@ -1,0 +1,43 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.env
+.env.*
+!.env.example
+
+# Tài liệu và notebook dùng cục bộ
+*.ipynb
+/spatial_vlm_spec.md
+AGENTS.md
+
+# Dữ liệu và checkpoint
+/data/vsi/
+/outputs/
+checkpoints/
+checkpoint-*/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+pytorch_model*.bin
+adapter_model*.bin
+
+# Môi trường và thư viện đã cài
+.venv/
+venv/
+.conda/
+site-packages/
+/lib/
+/libs/
+/vendor/
+*.whl
+*.egg
+*.egg-info/
+*.dll
+*.pyd
+*.so
+*.so.*
+*.dylib
+
+/.github/modernize/.runtime/

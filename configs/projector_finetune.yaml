@@ -1,0 +1,17 @@
+model_id: OpenGVLab/InternVL3-2B
+model_revision: bf0702d5c066ee4aaac536d20b32fa9b72e3847c
+dataset_revision: 5d9f0cd60645518ec81dc5ff77f87b3979922af2
+annotations: data/vsi/vsi_train_10k.jsonl
+video_root: data/vsi/videos
+output_dir: outputs/projector_finetune
+frames: 4
+train_examples: 700
+val_examples: 140
+val_scene_fraction: 0.1
+seed: 42
+epochs: 1
+grad_accum: 8
+learning_rate: 0.0001
+weight_decay: 0.01
+save_every: 25
+gradient_checkpointing: true

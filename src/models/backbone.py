@@ -1,0 +1,70 @@
+"""Projector-only training on the original InternVL3-2B checkpoint."""
+
+import os
+
+import torch
+from torch.nn import functional as F
+
+from src.data.internvl_inputs import InternVLInputs
+
+
+class InternVLProjector:
+    def __init__(self, model, tokenizer, device, gradient_checkpointing):
+        self.model = model
+        self.device = device
+        self.fp16 = device.type == "cuda"
+        self.gradient_checkpointing = gradient_checkpointing
+        self.image_size = model.config.force_image_size or model.config.vision_config.image_size
+        self.inputs = InternVLInputs(model, tokenizer)
+
+        model.requires_grad_(False)
+        self.projector = model.mlp1.float().requires_grad_(True)
+        model.language_model.config.use_cache = False
+        if gradient_checkpointing:
+            model.language_model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+        self.set_training(False)
+
+    def set_training(self, training):
+        self.model.eval()
+        self.projector.train(training)
+        # Transformers recomputes decoder layers only in training mode.
+        self.model.language_model.train(training and self.gradient_checkpointing)
+
+    def loss_sum(self, pixels, input_ids, labels):
+        input_ids = input_ids.to(self.device)
+        labels = labels.to(self.device)
+        image_positions = input_ids.eq(self.inputs.context_id).nonzero(as_tuple=True)[0]
+        pixels = pixels.to(self.device, dtype=self.model.vision_model.dtype)
+        llm = self.model.language_model
+        with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.fp16):
+            # The frozen ViT sees tensors without grad. extract_feature still trains mlp1.
+            visual = self.model.extract_feature(pixels).flatten(0, 1)
+            embeddings = llm.get_input_embeddings()(input_ids)
+            embeddings = embeddings.index_copy(0, image_positions, visual.to(embeddings.dtype))
+            # Each target uses the logits from the previous position. Materialize only those logits.
+            positions = labels[1:].ne(-100).nonzero(as_tuple=True)[0]
+            logits = llm(
+                inputs_embeds=embeddings.unsqueeze(0),
+                logits_to_keep=positions,
+                use_cache=False,
+                return_dict=True,
+            ).logits[0]
+        return F.cross_entropy(logits.float(), labels[positions + 1], reduction="sum")
+
+
+def load_model(settings, device):
+    os.environ.setdefault("USE_TF", "0")
+    from transformers import AutoModel, AutoTokenizer
+
+    model_id = settings["model_id"]
+    options = {"revision": settings["model_revision"], "trust_remote_code": True}
+    tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=False, **options)
+    dtype = torch.float16 if device.type == "cuda" else torch.float32
+    model = AutoModel.from_pretrained(
+        model_id, torch_dtype=dtype, use_flash_attn=False, **options
+    ).to(device)
+    # In the pinned Transformers version Qwen2 selects the attention backend at forward time.
+    model.language_model.config._attn_implementation = "sdpa"
+    return InternVLProjector(model, tokenizer, device, settings["gradient_checkpointing"])
