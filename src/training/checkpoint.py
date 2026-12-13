@@ -1,4 +1,4 @@
-"""Persist projector training state and export projector weights."""
+"""Persist training state and export the selected module's best weights."""
 
 import json
 
@@ -11,14 +11,15 @@ def _save_atomic(payload, path):
     temporary.replace(path)
 
 
-class ProjectorCheckpoints:
+class TrainingCheckpoints:
     def __init__(self, output, model, optimizer, scaler, settings):
         self.output = output
         self.model = model
         self.optimizer = optimizer
         self.scaler = scaler
-        self.model_id = settings["model_id"]
-        self.model_revision = settings["model_revision"]
+        self.module = model.trainable_module
+        self.module_key = model.checkpoint_key
+        self.metadata = {name: settings[name] for name in model.checkpoint_fields}
         self.last_path = output / "last.pt"
 
     def start(self, splits, resume):
@@ -35,7 +36,7 @@ class ProjectorCheckpoints:
             }
 
         checkpoint = torch.load(self.last_path, map_location="cpu", weights_only=True)
-        self.model.projector.load_state_dict(checkpoint["projector"])
+        self.module.load_state_dict(checkpoint[self.module_key])
         self.optimizer.load_state_dict(checkpoint["optimizer"])
         self.scaler.load_state_dict(checkpoint["scaler"])
         torch.set_rng_state(checkpoint["torch_rng"])
@@ -47,7 +48,7 @@ class ProjectorCheckpoints:
         _save_atomic(
             {
                 "state": state,
-                "projector": self.model.projector.state_dict(),
+                self.module_key: self.module.state_dict(),
                 "optimizer": self.optimizer.state_dict(),
                 "scaler": self.scaler.state_dict(),
                 "torch_rng": torch.get_rng_state(),
@@ -56,14 +57,13 @@ class ProjectorCheckpoints:
             self.last_path,
         )
 
-    def export_projector(self, step, val_loss):
+    def export_weights(self, step, val_loss):
         _save_atomic(
             {
-                "model_id": self.model_id,
-                "model_revision": self.model_revision,
-                "projector": self.model.projector.state_dict(),
+                **self.metadata,
+                self.module_key: self.module.state_dict(),
                 "step": step,
                 "val_loss": val_loss,
             },
-            self.output / "projector.pt",
+            self.output / f"{self.module_key}.pt",
         )

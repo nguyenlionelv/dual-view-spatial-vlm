@@ -1,4 +1,4 @@
-"""Projector-only training on the original InternVL3-2B checkpoint."""
+"""Load InternVL3-2B and compute its answer-token training loss."""
 
 import os
 
@@ -6,9 +6,12 @@ import torch
 from torch.nn import functional as F
 
 from src.data.internvl_inputs import InternVLInputs
+from src.data.video import load_clip
 
 
-class InternVLProjector:
+class InternVLBackbone:
+    checkpoint_fields = ("model_id", "model_revision")
+
     def __init__(self, model, tokenizer, device, gradient_checkpointing):
         self.model = model
         self.device = device
@@ -18,29 +21,32 @@ class InternVLProjector:
         self.inputs = InternVLInputs(model, tokenizer)
 
         model.requires_grad_(False)
-        self.projector = model.mlp1.float().requires_grad_(True)
         model.language_model.config.use_cache = False
         if gradient_checkpointing:
             model.language_model.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": False}
             )
-        self.set_training(False)
 
     def set_training(self, training):
         self.model.eval()
-        self.projector.train(training)
+        self.trainable_module.train(training)
         # Transformers recomputes decoder layers only in training mode.
         self.model.language_model.train(training and self.gradient_checkpointing)
 
-    def loss_sum(self, pixels, input_ids, labels):
+    def load_video(self, path, frames):
+        return load_clip(path, frames, self.image_size)
+
+    def extract_feature(self, pixels):
+        pixels = pixels.to(self.device, dtype=self.model.vision_model.dtype)
+        return self.model.extract_feature(pixels)
+
+    def loss_sum(self, video, input_ids, labels):
         input_ids = input_ids.to(self.device)
         labels = labels.to(self.device)
         image_positions = input_ids.eq(self.inputs.context_id).nonzero(as_tuple=True)[0]
-        pixels = pixels.to(self.device, dtype=self.model.vision_model.dtype)
         llm = self.model.language_model
         with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.fp16):
-            # The frozen ViT sees tensors without grad. extract_feature still trains mlp1.
-            visual = self.model.extract_feature(pixels).flatten(0, 1)
+            visual = self.extract_feature(video).flatten(0, 1)
             embeddings = llm.get_input_embeddings()(input_ids)
             embeddings = embeddings.index_copy(0, image_positions, visual.to(embeddings.dtype))
             # Each target uses the logits from the previous position. Materialize only those logits.
@@ -54,7 +60,17 @@ class InternVLProjector:
         return F.cross_entropy(logits.float(), labels[positions + 1], reduction="sum")
 
 
-def load_model(settings, device):
+class InternVLProjector(InternVLBackbone):
+    checkpoint_key = "projector"
+
+    def __init__(self, model, tokenizer, device, gradient_checkpointing):
+        super().__init__(model, tokenizer, device, gradient_checkpointing)
+        self.projector = model.mlp1.float().requires_grad_(True)
+        self.trainable_module = self.projector
+        self.set_training(False)
+
+
+def load_internvl(settings, device):
     os.environ.setdefault("USE_TF", "0")
     from transformers import AutoModel, AutoTokenizer
 
@@ -67,4 +83,9 @@ def load_model(settings, device):
     ).to(device)
     # In the pinned Transformers version Qwen2 selects the attention backend at forward time.
     model.language_model.config._attn_implementation = "sdpa"
+    return model, tokenizer
+
+
+def load_model(settings, device):
+    model, tokenizer = load_internvl(settings, device)
     return InternVLProjector(model, tokenizer, device, settings["gradient_checkpointing"])
