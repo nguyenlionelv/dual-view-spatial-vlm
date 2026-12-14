@@ -1,0 +1,142 @@
+"""Qwen2.5-VL with optional per-frame CGMF before its pretrained patch merger."""
+
+import torch
+from torch.nn import functional as F
+from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
+
+from src.data.qwen_vl_inputs import QwenVLInputs
+from src.data.video import read_frames, vggt_pixels
+from src.models.cgmf import CGMF
+from src.models.vggt_encoder import load_vggt_encoder
+
+
+class QwenWithImageFeatures(Qwen2_5_VLForConditionalGeneration):
+    """Reuse one set of image embeddings across questions on the same scene."""
+
+    def embed_images(self, ids, features):
+        embeddings = self.get_input_embeddings()(ids)
+        mask = ids.eq(self.config.image_token_id).unsqueeze(-1)
+        return embeddings.masked_scatter(mask, features.to(embeddings.dtype))
+
+    def prepare_inputs_for_generation(self, input_ids, visual_features=None, **kwargs):
+        inputs = super().prepare_inputs_for_generation(input_ids, **kwargs)
+        if visual_features is not None and inputs["cache_position"][0] == 0:
+            # Keep input_ids and image_grid_thw for Qwen's native multimodal RoPE.
+            inputs["inputs_embeds"] = self.embed_images(inputs["input_ids"], visual_features)
+        return inputs
+
+
+class QwenVLBackbone:
+    checkpoint_fields = ("model_id", "model_revision", "frames", "min_pixels", "max_pixels")
+
+    def __init__(self, model, processor, device):
+        self.model = model.requires_grad_(False).eval()
+        self.inputs = QwenVLInputs(processor, model.config.image_token_id)
+        self.device = device
+        self.fp16 = device.type == "cuda"
+
+    def set_training(self, training):
+        self.model.eval()
+
+    def load_video(self, path, frames):
+        return self.preprocess(read_frames(path, frames))
+
+    def preprocess(self, images):
+        data = self.inputs.processor.image_processor(images=images, return_tensors="pt")
+        return data.pixel_values.to(self.device, self.model.visual.dtype), data.image_grid_thw.to(self.device)
+
+    def extract_feature(self, video):
+        pixels, grid = video
+        return self.model.visual(pixels, grid_thw=grid)
+
+    def generation_inputs(self, video, features, question, frames):
+        grid = video[1]
+        ids = self.inputs.prompt_ids(question, frames).to(self.device)
+        ids = ids.repeat_interleave(self.inputs.token_repeats(ids, grid)).unsqueeze(0)
+        return dict(
+            input_ids=ids, attention_mask=torch.ones_like(ids), image_grid_thw=grid,
+            visual_features=features, use_cache=True,
+        )
+
+    def decode_generation(self, tokens, input_ids):
+        return self.inputs.tokenizer.decode(tokens[0, input_ids.size(1):], skip_special_tokens=True).strip()
+
+
+class QwenVLCGMF(QwenVLBackbone):
+    checkpoint_key = "qwen_cgmf"
+    checkpoint_fields = QwenVLBackbone.checkpoint_fields + (
+        "vggt_model_id", "vggt_revision", "vggt_image_size", "cgmf_head_dim", "cgmf_dropout",
+    )
+
+    def __init__(self, model, processor, spatial_encoder, device, settings):
+        super().__init__(model, processor, device)
+        self.spatial_encoder = spatial_encoder
+        self.spatial_image_size = settings["vggt_image_size"]
+        self.trainable_module = CGMF(
+            model.config.vision_config.hidden_size, spatial_encoder.output_dim,
+            settings["cgmf_head_dim"], settings["cgmf_dropout"],
+        ).to(device)
+        self.gradient_checkpointing = settings["gradient_checkpointing"]
+        if self.gradient_checkpointing:
+            model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        self.set_training(False)
+
+    def set_training(self, training):
+        self.model.eval()
+        self.model.model.train(training and self.gradient_checkpointing)
+        self.trainable_module.train(training)
+
+    def preprocess(self, images):
+        pixels, grid = super().preprocess(images)
+        geometry = vggt_pixels(images, self.spatial_image_size, self.spatial_encoder.patch_size)
+        return pixels, grid, geometry
+
+    def load_training_video(self, path, frames):
+        return self.load_video(path, frames)
+
+    def extract_feature(self, video):
+        pixels, grid, geometry = video
+        with torch.no_grad():
+            spatial, camera = self.spatial_encoder(geometry.unsqueeze(0).to(pixels))
+
+        def fuse_before_merger(module, args):
+            # Qwen groups windows within each image, preserving frame boundaries.
+            # CGMF keeps query order. Qwen then merges and restores spatial order.
+            patches = args[0].reshape(1, grid.size(0), -1, args[0].size(-1))
+            return (self.trainable_module(patches, spatial, camera).reshape_as(args[0]),)
+
+        with self.model.visual.merger.register_forward_pre_hook(fuse_before_merger):
+            return self.model.visual(pixels, grid_thw=grid)
+
+    def loss_sum(self, video, input_ids, labels):
+        grid = video[1]
+        ids = input_ids.to(self.device)
+        repeats = self.inputs.token_repeats(ids, grid)
+        ids = ids.repeat_interleave(repeats).unsqueeze(0)
+        labels = labels.to(self.device).repeat_interleave(repeats)
+        with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.fp16):
+            embeddings = self.model.embed_images(ids, self.extract_feature(video))
+            positions, _ = self.model.get_rope_index(ids, image_grid_thw=grid)
+            hidden = self.model.model(
+                inputs_embeds=embeddings, position_ids=positions, use_cache=False, return_dict=True,
+            ).last_hidden_state
+            supervised = labels[1:].ne(-100)
+            logits = self.model.lm_head(hidden[0, :-1][supervised])
+        return F.cross_entropy(logits.float(), labels[1:][supervised], reduction="sum")
+
+
+def load_qwen_vl(settings, device):
+    model_id = settings["model_id"]
+    revision = settings["model_revision"]
+    processor = AutoProcessor.from_pretrained(
+        model_id, revision=revision, min_pixels=settings["min_pixels"], max_pixels=settings["max_pixels"],
+        use_fast=False,
+    )
+    dtype = torch.float16 if device.type == "cuda" else torch.float32
+    model = QwenWithImageFeatures.from_pretrained(
+        model_id, revision=revision, torch_dtype=dtype, attn_implementation="sdpa",
+    ).to(device)
+    if settings["model_variant"] == "qwen_vl_pretrained":
+        return QwenVLBackbone(model, processor, device)
+    spatial_encoder = load_vggt_encoder(settings, device, dtype)
+    return QwenVLCGMF(model, processor, spatial_encoder, device, settings)

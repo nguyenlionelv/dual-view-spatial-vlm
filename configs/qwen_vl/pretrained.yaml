@@ -1,0 +1,7 @@
+model_variant: qwen_vl_pretrained
+model_id: Qwen/Qwen2.5-VL-3B-Instruct
+model_revision: 66285546d2b821cf421d4f5eb2576359d3770cd3
+frames: 4
+min_pixels: 3136
+max_pixels: 153664
+output_dir: outputs/qwen_vl_pretrained

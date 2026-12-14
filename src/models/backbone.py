@@ -43,6 +43,19 @@ class InternVLBackbone:
         pixels = pixels.to(self.device, dtype=self.model.vision_model.dtype)
         return self.model.extract_feature(pixels)
 
+    def generation_inputs(self, video, features, question, frames):
+        self.model.img_context_token_id = self.inputs.context_id
+        tokenizer = self.inputs.tokenizer
+        prompt = self.inputs.build_prompt({"question": question}, frames)
+        inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(self.device)
+        pixels = video[0] if isinstance(video, tuple) else video
+        return dict(inputs, pixel_values=pixels, visual_features=features,
+                    eos_token_id=self.inputs.stop_id, pad_token_id=tokenizer.pad_token_id)
+
+    def decode_generation(self, tokens, input_ids):
+        answer = self.inputs.tokenizer.decode(tokens[0], skip_special_tokens=True)
+        return answer.split(self.model.conv_template.sep.strip())[0].strip()
+
     def loss_sum(self, video, input_ids, labels):
         input_ids = input_ids.to(self.device)
         labels = labels.to(self.device)

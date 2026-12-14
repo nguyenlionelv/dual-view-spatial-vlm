@@ -17,6 +17,8 @@ import torch
 from huggingface_hub import hf_hub_download
 from tqdm.auto import tqdm
 
+from src.evaluation.vsi_analysis import analyze_predictions, read_predictions
+
 
 TASKS = (
     ("All tasks", "Overall", "Macro average", "overall"),
@@ -112,9 +114,6 @@ def generate_predictions(model, by_scene, settings, evaluator, frames, path):
             completed = {json.loads(line)["id"] for line in file}
 
     model.set_training(False)
-    internvl = model.model
-    internvl.img_context_token_id = model.inputs.context_id
-    tokenizer = model.inputs.tokenizer
     total = sum(len(questions) for questions in by_scene.values())
     with path.open("a", encoding="utf-8") as output, tqdm(total=total, initial=len(completed), unit="câu") as progress:
         for (source, scene), questions in sorted(by_scene.items()):
@@ -122,29 +121,19 @@ def generate_predictions(model, by_scene, settings, evaluator, frames, path):
             if not pending:
                 continue
             video = model.load_video(Path(settings["video_root"]) / source / f"{scene}.mp4", frames)
-            pixels = video[0] if isinstance(video, tuple) else video
             with torch.autocast(model.device.type, dtype=torch.float16, enabled=model.fp16):
                 features = model.extract_feature(video)
             for doc in pending:
                 prompt = evaluator["vsibench_doc_to_text"](doc, {})
-                formatted = model.inputs.build_prompt({"question": prompt}, frames)
-                inputs = tokenizer(formatted, return_tensors="pt", add_special_tokens=False).to(model.device)
+                inputs = model.generation_inputs(video, features, prompt, frames)
                 if model.fp16:
                     torch.cuda.synchronize(model.device)
                 started = perf_counter()
-                tokens = internvl.generate(
-                    **inputs,
-                    pixel_values=pixels,
-                    visual_features=features,
-                    eos_token_id=model.inputs.stop_id,
-                    pad_token_id=tokenizer.pad_token_id,
-                    **settings["generation"],
-                )
+                tokens = model.model.generate(**inputs, **settings["generation"])
                 if model.fp16:
                     torch.cuda.synchronize(model.device)
                 seconds = perf_counter() - started
-                answer = tokenizer.decode(tokens[0], skip_special_tokens=True)
-                answer = answer.split(internvl.conv_template.sep.strip())[0].strip()
+                answer = model.decode_generation(tokens, inputs["input_ids"])
                 row = {
                     "id": doc["id"],
                     "model": settings["model_variant"],
@@ -164,10 +153,15 @@ def generate_predictions(model, by_scene, settings, evaluator, frames, path):
 
 def run_vsi_bench(model, checkpoint_path, settings, output_root):
     started = perf_counter()
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    model.trainable_module.load_state_dict(checkpoint[model.checkpoint_key])
-    with Path(checkpoint_path).open("rb") as file:
-        checksum = hashlib.file_digest(file, "sha256").hexdigest()
+    metadata = settings
+    checksum = step = val_loss = None
+    if checkpoint_path is not None:
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        model.trainable_module.load_state_dict(checkpoint[model.checkpoint_key])
+        metadata = checkpoint
+        step, val_loss = checkpoint["step"], checkpoint["val_loss"]
+        with Path(checkpoint_path).open("rb") as file:
+            checksum = hashlib.file_digest(file, "sha256").hexdigest()
     annotation_path = hf_hub_download(
         settings["dataset_id"], "test.jsonl", repo_type="dataset", revision=settings["dataset_revision"]
     )
@@ -182,7 +176,7 @@ def run_vsi_bench(model, checkpoint_path, settings, output_root):
     scope = "full" if settings["questions_per_type"] is None else "subset"
     variant = settings["model_variant"]
     run_config = {
-        **{name: checkpoint[name] for name in model.checkpoint_fields if name != "frames"},
+        **{name: metadata[name] for name in model.checkpoint_fields if name != "frames"},
         "scope": scope,
         "project_revision": settings["project_revision"],
         "dataset": settings["dataset_id"],
@@ -190,7 +184,7 @@ def run_vsi_bench(model, checkpoint_path, settings, output_root):
         "evaluator_revision": settings["evaluator_revision"],
         "model_variant": variant,
         "checkpoint_sha256": checksum,
-        "checkpoint_step": checkpoint["step"],
+        "checkpoint_step": step,
         "frames_per_video": settings["frames"],
         "seed": settings["seed"],
         "generation": settings["generation"],
@@ -201,7 +195,7 @@ def run_vsi_bench(model, checkpoint_path, settings, output_root):
     output = Path(output_root) / f"{scope}-{variant}-{run_id}"
     output.mkdir(parents=True, exist_ok=True)
     (output / "run_config.json").write_text(serialized, encoding="utf-8")
-    print(f"VSI-Bench {scope} · {variant} · checkpoint bước {checkpoint['step']} · {len(selected)} câu")
+    print(f"VSI-Bench {scope} · {variant} · {len(selected)} câu")
 
     prepare_videos(by_scene, settings)
     evaluator = load_evaluator(settings["cache_dir"], settings["evaluator_revision"])
@@ -209,19 +203,22 @@ def run_vsi_bench(model, checkpoint_path, settings, output_root):
     inference_started = perf_counter()
     generate_predictions(model, by_scene, settings, evaluator, settings["frames"], predictions_path)
     inference_seconds = perf_counter() - inference_started
-    with predictions_path.open(encoding="utf-8") as file:
-        predictions = [json.loads(line) for line in file]
+    predictions = read_predictions(predictions_path)
+    tables = analyze_predictions(predictions, output)
     scored = [{"question_type": row["question_type"], row["metric"]: row["score"]} for row in predictions]
     official = evaluator["vsibench_aggregate_results"](scored)
     task_table = pd.DataFrame(TASKS, columns=["group", "task", "scoring", "metric"]).set_index("metric")
     scores = task_table.assign(**{variant: pd.Series({key: official[key] for key in task_table.index})})
+    task_keys = scores.index.str.replace(r"_(accuracy|MRA:.*)$", "", regex=True)
+    counts = tables["task_counts"].reindex(task_keys)
+    scores = scores.join(counts.set_axis(scores.index))
     scores.to_csv(output / "scores.csv")
 
     generation_seconds = sum(row["generation_seconds"] for row in predictions)
     diagnostics = pd.DataFrame([{
         "model": variant,
-        "checkpoint_step": checkpoint["step"],
-        "checkpoint_val_loss": checkpoint["val_loss"],
+        "checkpoint_step": step,
+        "checkpoint_val_loss": val_loss,
         "questions": len(predictions),
         "parse_errors": sum(row["parse_error"] for row in predictions),
         "mean_generation_seconds": round(generation_seconds / len(predictions), 3),
