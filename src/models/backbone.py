@@ -36,6 +36,9 @@ class InternVLBackbone:
     def load_video(self, path, frames):
         return load_clip(path, frames, self.image_size)
 
+    def load_training_video(self, path, frames):
+        return self.load_video(path, frames)
+
     def extract_feature(self, pixels):
         pixels = pixels.to(self.device, dtype=self.model.vision_model.dtype)
         return self.model.extract_feature(pixels)

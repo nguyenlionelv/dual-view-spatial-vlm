@@ -6,7 +6,7 @@ import torch
 from PIL import Image
 
 
-def read_frames(path, frames):
+def sample_clip(path, frames):
     """Sample the midpoint of each equal segment, in chronological order."""
     capture = cv2.VideoCapture(str(path))
     selected = []
@@ -19,7 +19,12 @@ def read_frames(path, frames):
             selected.append(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
     finally:
         capture.release()
-    return selected
+    return selected, frame_ids.tolist()
+
+
+def read_frames(path, frames):
+    images, _ = sample_clip(path, frames)
+    return images
 
 
 def internvl_pixels(frames, image_size):

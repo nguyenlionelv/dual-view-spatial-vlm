@@ -1,0 +1,4 @@
+datasets==4.4.1
+loguru==0.7.3
+pandas>=2,<4
+tqdm>=4,<5

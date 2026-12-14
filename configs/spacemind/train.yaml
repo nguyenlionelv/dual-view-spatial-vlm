@@ -3,6 +3,8 @@ model_revision: bf0702d5c066ee4aaac536d20b32fa9b72e3847c
 vggt_model_id: facebook/VGGT-1B
 vggt_revision: 860abec7937da0a4c03c41d3c269c366e82abdf9
 vggt_image_size: 518
+feature_cache_gib: 16
+feature_cache_reserve_gib: 12
 cgmf_head_dim: 64
 cgmf_dropout: 0.1
 dataset_revision: 5d9f0cd60645518ec81dc5ff77f87b3979922af2

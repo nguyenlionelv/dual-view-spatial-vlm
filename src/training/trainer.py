@@ -23,7 +23,7 @@ class TrainingExample:
 
 def loss_for_example(model, example, settings):
     video_path = Path(settings["video_root"]) / example.video
-    video = model.load_video(video_path, settings["frames"])
+    video = model.load_training_video(video_path, settings["frames"])
     return model.loss_sum(video, example.input_ids, example.labels)
 
 

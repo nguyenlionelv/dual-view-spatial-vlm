@@ -32,6 +32,7 @@ def score_answer(task, answer, target):
 @torch.inference_mode()
 def compare_projector_cgmf(model, rows, settings, generation):
     model.set_training(False)
+    model.place_encoders(model.device)
     internvl = model.model
     tokenizer = model.inputs.tokenizer
     internvl.img_context_token_id = model.inputs.context_id
