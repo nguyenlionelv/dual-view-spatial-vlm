@@ -56,7 +56,15 @@ class SpaceMind(InternVLBackbone):
             return self.model.mlp1(grid.flatten(1, 2))
 
 
-def load_spacemind(settings, device):
+class ProjectorCGMF(SpaceMind):
+    checkpoint_key = "projector_cgmf"
+    checkpoint_fields = SpaceMind.checkpoint_fields + ("projector_sha256",)
+
+
+def load_spacemind(settings, device, projector_weights=None):
     model, tokenizer = load_internvl(settings, device)
     spatial_encoder = load_vggt_encoder(settings, device, model.vision_model.dtype)
-    return SpaceMind(model, tokenizer, spatial_encoder, device, settings)
+    if projector_weights is None:
+        return SpaceMind(model, tokenizer, spatial_encoder, device, settings)
+    model.mlp1.load_state_dict(projector_weights)
+    return ProjectorCGMF(model, tokenizer, spatial_encoder, device, settings)

@@ -37,6 +37,9 @@ def validate(model, examples, settings):
 def run_training(model, splits, settings, output, max_steps=None, resume=False):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
+    if resume:
+        with (output / "splits.json").open(encoding="utf-8") as saved_splits:
+            splits = json.load(saved_splits)
 
     examples = {}
     for split, rows in splits.items():

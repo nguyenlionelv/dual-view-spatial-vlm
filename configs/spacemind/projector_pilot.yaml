@@ -1,0 +1,5 @@
+train_examples: 160
+val_examples: 70
+epochs: 1
+output_dir: outputs/projector_cgmf
+max_new_tokens: 16

@@ -8,23 +8,24 @@ from urllib.request import urlopen
 from src.data.vsi_dataset import make_splits, missing_videos, read_annotations
 
 
-def prepare_dataset(settings, archive_dir=None):
+def prepare_dataset(settings, archive_dir=None, splits=None):
     from zstandard import ZstdDecompressor
 
     repo = "nyu-visionx/VSI-Train-10k"
     revision = settings["dataset_revision"]
-    annotations = Path(settings["annotations"])
-    if not annotations.is_file():
-        from huggingface_hub import hf_hub_download
+    if splits is None:
+        annotations = Path(settings["annotations"])
+        if not annotations.is_file():
+            from huggingface_hub import hf_hub_download
 
-        annotations.parent.mkdir(parents=True, exist_ok=True)
-        downloaded = hf_hub_download(
-            repo, "vsi_train_10k.jsonl", repo_type="dataset", revision=revision
-        )
-        partial = annotations.with_suffix(".jsonl.part")
-        shutil.copyfile(downloaded, partial)
-        partial.replace(annotations)
-    splits = make_splits(read_annotations(annotations), settings)
+            annotations.parent.mkdir(parents=True, exist_ok=True)
+            downloaded = hf_hub_download(
+                repo, "vsi_train_10k.jsonl", repo_type="dataset", revision=revision
+            )
+            partial = annotations.with_suffix(".jsonl.part")
+            shutil.copyfile(downloaded, partial)
+            partial.replace(annotations)
+        splits = make_splits(read_annotations(annotations), settings)
     root = Path(settings["video_root"])
     missing = missing_videos(splits, root)
     for index in range(9):
