@@ -1,4 +1,4 @@
-model_variant: qwen_vl_cgmf
+model_variant: qwen_vl_cgmf_projector
 model_id: Qwen/Qwen2.5-VL-3B-Instruct
 model_revision: 66285546d2b821cf421d4f5eb2576359d3770cd3
 frames: 4
@@ -12,8 +12,8 @@ cgmf_dropout: 0.1
 dataset_revision: 5d9f0cd60645518ec81dc5ff77f87b3979922af2
 annotations: data/vsi/vsi_train_10k.jsonl
 video_root: data/vsi/videos
-output_dir: outputs/qwen_vl_cgmf
-train_examples: 0  # Use every QA in the training scenes.
+output_dir: outputs/qwen_vl_cgmf_projector
+train_examples: 2000  # Sample QA by task after splitting scenes.
 val_examples: 0    # Use every QA in the held-out scenes.
 val_scene_fraction: 0.1
 seed: 42

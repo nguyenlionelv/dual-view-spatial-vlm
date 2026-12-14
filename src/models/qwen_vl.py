@@ -7,6 +7,7 @@ from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 from src.data.qwen_vl_inputs import QwenVLInputs
 from src.data.video import read_frames, vggt_pixels
 from src.models.cgmf import CGMF
+from src.models.post_fusion_self_attention import PostFusionSelfAttention
 from src.models.vggt_encoder import load_vggt_encoder
 
 
@@ -72,10 +73,27 @@ class QwenVLCGMF(QwenVLBackbone):
         super().__init__(model, processor, device)
         self.spatial_encoder = spatial_encoder
         self.spatial_image_size = settings["vggt_image_size"]
-        self.trainable_module = CGMF(
-            model.config.vision_config.hidden_size, spatial_encoder.output_dim,
+        visual_dim = model.config.vision_config.hidden_size
+        self.fusion = CGMF(
+            visual_dim, spatial_encoder.output_dim,
             settings["cgmf_head_dim"], settings["cgmf_dropout"],
         ).to(device)
+        self.post_fusion = torch.nn.Identity()
+        self.trainable_module = self.fusion
+        variant = settings["model_variant"]
+        if variant in ("qwen_vl_cgmf_projector", "qwen_vl_cgmf_projector_self_attention"):
+            # The trainer uses autocast and GradScaler with FP32 trainable weights
+            projector = model.visual.merger.float().requires_grad_(True)
+            self.trainable_module = torch.nn.ModuleDict({"cgmf": self.fusion, "projector": projector})
+            self.checkpoint_key = "qwen_cgmf_projector"
+            self.checkpoint_fields += ("model_variant",)
+            if variant == "qwen_vl_cgmf_projector_self_attention":
+                self.post_fusion = PostFusionSelfAttention(
+                    visual_dim, settings["post_fusion_attention_heads"], settings["post_fusion_alpha_init"],
+                ).to(device)
+                self.trainable_module["post_fusion"] = self.post_fusion
+                self.checkpoint_key = "qwen_cgmf_projector_self_attention"
+                self.checkpoint_fields += ("post_fusion_attention_heads", "post_fusion_alpha_init")
         self.gradient_checkpointing = settings["gradient_checkpointing"]
         if self.gradient_checkpointing:
             model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -103,7 +121,8 @@ class QwenVLCGMF(QwenVLBackbone):
             # Qwen groups windows within each image, preserving frame boundaries.
             # CGMF keeps query order. Qwen then merges and restores spatial order.
             patches = args[0].reshape(1, grid.size(0), -1, args[0].size(-1))
-            return (self.trainable_module(patches, spatial, camera).reshape_as(args[0]),)
+            fused = self.fusion(patches, spatial, camera)
+            return (self.post_fusion(fused).reshape_as(args[0]),)
 
         with self.model.visual.merger.register_forward_pre_hook(fuse_before_merger):
             return self.model.visual(pixels, grid_thw=grid)
