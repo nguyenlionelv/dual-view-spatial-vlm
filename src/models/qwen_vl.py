@@ -1,5 +1,8 @@
 """Qwen2.5-VL with optional per-frame CGMF before its pretrained patch merger."""
 
+import hashlib
+from pathlib import Path
+
 import torch
 from torch.nn import functional as F
 from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
@@ -162,7 +165,20 @@ class QwenVLCGMF(TrainableQwenVL):
             return self.model.visual(pixels, grid_thw=grid)
 
 
+class QwenVLFrozenProjectorCGMF(QwenVLCGMF):
+    checkpoint_key = "qwen_cgmf_frozen_projector"
+    checkpoint_fields = QwenVLCGMF.checkpoint_fields + ("model_variant", "projector_sha256")
+
+
 def load_qwen_vl(settings, device):
+    variant = settings["model_variant"]
+    if variant == "qwen_vl_cgmf_frozen_projector":
+        with Path(settings["projector_checkpoint"]).open("rb") as file:
+            settings["projector_sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
+            file.seek(0)
+            projector_checkpoint = torch.load(file, map_location="cpu", weights_only=True)
+        settings.update({name: projector_checkpoint[name] for name in QwenVLBackbone.checkpoint_fields})
+
     model_id = settings["model_id"]
     revision = settings["model_revision"]
     processor = AutoProcessor.from_pretrained(
@@ -173,10 +189,12 @@ def load_qwen_vl(settings, device):
     model = QwenWithImageFeatures.from_pretrained(
         model_id, revision=revision, torch_dtype=dtype, attn_implementation="sdpa",
     ).to(device)
-    variant = settings["model_variant"]
     if variant == "qwen_vl_pretrained":
         return QwenVLBackbone(model, processor, device)
     if variant == "qwen_vl_projector":
         return QwenVLProjector(model, processor, device, settings)
     spatial_encoder = load_vggt_encoder(settings, device, dtype)
+    if variant == "qwen_vl_cgmf_frozen_projector":
+        model.visual.merger.float().load_state_dict(projector_checkpoint[QwenVLProjector.checkpoint_key])
+        return QwenVLFrozenProjectorCGMF(model, processor, spatial_encoder, device, settings)
     return QwenVLCGMF(model, processor, spatial_encoder, device, settings)
