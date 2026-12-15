@@ -108,6 +108,8 @@ class QwenVLProjector(TrainableQwenVL):
         super().__init__(model, processor, device, settings)
         # Keep trainable weights in FP32 for autocast and GradScaler.
         self.trainable_module = model.visual.merger.float().requires_grad_(True)
+        if settings["model_variant"] == "qwen_vl_projector_warmstart":
+            self.checkpoint_fields += ("projector_sha256",)
         self.set_training(False)
 
 
@@ -129,18 +131,24 @@ class QwenVLCGMF(TrainableQwenVL):
         self.post_fusion = torch.nn.Identity()
         self.trainable_module = self.fusion
         variant = settings["model_variant"]
-        if variant in ("qwen_vl_cgmf_projector", "qwen_vl_cgmf_projector_self_attention"):
+        if variant in (
+            "qwen_vl_cgmf_projector",
+            "qwen_vl_cgmf_projector_self_attention",
+            "qwen_vl_cgmf_warmstart_projector",
+            "qwen_vl_cgmf_self_attention_warmstart_projector",
+        ):
             # The trainer uses autocast and GradScaler with FP32 trainable weights
             projector = model.visual.merger.float().requires_grad_(True)
             self.trainable_module = torch.nn.ModuleDict({"cgmf": self.fusion, "projector": projector})
-            self.checkpoint_key = "qwen_cgmf_projector"
+            self.checkpoint_key = f"qwen_{variant.removeprefix('qwen_vl_')}"
             self.checkpoint_fields += ("model_variant",)
-            if variant == "qwen_vl_cgmf_projector_self_attention":
+            if variant in ("qwen_vl_cgmf_warmstart_projector", "qwen_vl_cgmf_self_attention_warmstart_projector"):
+                self.checkpoint_fields += ("projector_sha256",)
+            if variant in ("qwen_vl_cgmf_projector_self_attention", "qwen_vl_cgmf_self_attention_warmstart_projector"):
                 self.post_fusion = PostFusionSelfAttention(
                     visual_dim, settings["post_fusion_attention_heads"], settings["post_fusion_alpha_init"],
                 ).to(device)
                 self.trainable_module["post_fusion"] = self.post_fusion
-                self.checkpoint_key = "qwen_cgmf_projector_self_attention"
                 self.checkpoint_fields += ("post_fusion_attention_heads", "post_fusion_alpha_init")
         self.set_training(False)
 
@@ -172,7 +180,13 @@ class QwenVLFrozenProjectorCGMF(QwenVLCGMF):
 
 def load_qwen_vl(settings, device):
     variant = settings["model_variant"]
-    if variant == "qwen_vl_cgmf_frozen_projector":
+    use_projector_checkpoint = variant in (
+        "qwen_vl_projector_warmstart",
+        "qwen_vl_cgmf_frozen_projector",
+        "qwen_vl_cgmf_warmstart_projector",
+        "qwen_vl_cgmf_self_attention_warmstart_projector",
+    )
+    if use_projector_checkpoint:
         with Path(settings["projector_checkpoint"]).open("rb") as file:
             settings["projector_sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
             file.seek(0)
@@ -189,12 +203,13 @@ def load_qwen_vl(settings, device):
     model = QwenWithImageFeatures.from_pretrained(
         model_id, revision=revision, torch_dtype=dtype, attn_implementation="sdpa",
     ).to(device)
+    if use_projector_checkpoint:
+        model.visual.merger.float().load_state_dict(projector_checkpoint[QwenVLProjector.checkpoint_key])
     if variant == "qwen_vl_pretrained":
         return QwenVLBackbone(model, processor, device)
-    if variant == "qwen_vl_projector":
+    if variant in ("qwen_vl_projector", "qwen_vl_projector_warmstart"):
         return QwenVLProjector(model, processor, device, settings)
     spatial_encoder = load_vggt_encoder(settings, device, dtype)
     if variant == "qwen_vl_cgmf_frozen_projector":
-        model.visual.merger.float().load_state_dict(projector_checkpoint[QwenVLProjector.checkpoint_key])
         return QwenVLFrozenProjectorCGMF(model, processor, spatial_encoder, device, settings)
     return QwenVLCGMF(model, processor, spatial_encoder, device, settings)

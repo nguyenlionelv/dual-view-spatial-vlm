@@ -1,4 +1,4 @@
-"""Train and validate the selected InternVL adaptation module."""
+"""Train and validate the selected model adaptation module."""
 
 import json
 import math
@@ -66,11 +66,18 @@ def run_training(model, splits, settings, output, max_steps=None, resume=False):
             file.write(json.dumps(metrics) + "\n")
 
     train = examples["train"]
+    validate_every = settings.get("validate_every", 0)
 
-    def finish_validation():
+    def validate_checkpoint():
+        if not state["pending_validation"]:
+            state["pending_validation"] = True
+            checkpoints.save_progress(state)
+        started = time.perf_counter()
         val_loss = validate(model, examples["val"], settings)
-        record(dict(step=state["step"], epoch=state["epoch"] + 1, val_loss=val_loss))
-        if state["updates"] and val_loss < state["best_val_loss"]:
+        is_best = state["updates"] > 0 and val_loss < state["best_val_loss"]
+        record(dict(step=state["step"], epoch=state["epoch"] + 1, val_loss=val_loss,
+                    best_checkpoint=is_best, validation_seconds=round(time.perf_counter() - started, 3)))
+        if is_best:
             checkpoints.export_weights(state["step"], val_loss)
             state["best_val_loss"] = val_loss
         if state["offset"] == len(train):
@@ -79,7 +86,7 @@ def run_training(model, splits, settings, output, max_steps=None, resume=False):
         checkpoints.save_progress(state)
 
     if state["pending_validation"]:
-        finish_validation()
+        validate_checkpoint()
     while state["epoch"] < settings["epochs"] and (max_steps is None or state["step"] < max_steps):
         epoch = state["epoch"]
         order = list(range(len(train)))
@@ -121,9 +128,10 @@ def run_training(model, splits, settings, output, max_steps=None, resume=False):
             reached_limit = max_steps is not None and state["step"] >= max_steps
             if reached_limit or state["offset"] == len(order):
                 break
-            if state["step"] % settings["save_every"] == 0:
+            if validate_every > 0 and state["step"] % validate_every == 0:
+                validate_checkpoint()
+                model.set_training(True)
+            elif state["step"] % settings["save_every"] == 0:
                 checkpoints.save_progress(state)
-        state["pending_validation"] = True
-        checkpoints.save_progress(state)
-        finish_validation()
+        validate_checkpoint()
     return state
