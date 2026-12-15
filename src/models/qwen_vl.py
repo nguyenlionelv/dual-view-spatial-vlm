@@ -178,6 +178,50 @@ class QwenVLFrozenProjectorCGMF(QwenVLCGMF):
     checkpoint_fields = QwenVLCGMF.checkpoint_fields + ("model_variant", "projector_sha256")
 
 
+class QwenVLCGMFLoRA(QwenVLCGMF):
+    checkpoint_key = "qwen_cgmf_warmstart_projector_lora"
+    checkpoint_fields = QwenVLCGMF.checkpoint_fields + (
+        "model_variant", "cgmf_source_sha256", "lora_rank", "lora_alpha", "lora_dropout", "lora_target_modules",
+    )
+
+    def __init__(self, model, processor, spatial_encoder, device, settings, fusion_weights):
+        from peft import LoraConfig, inject_adapter_in_model
+
+        super().__init__(model, processor, spatial_encoder, device, settings)
+        vision_modules = torch.nn.ModuleDict({"cgmf": self.fusion, "projector": model.visual.merger.float()})
+        vision_modules.load_state_dict(fusion_weights)
+        vision_modules.requires_grad_(False).eval()
+
+        targets = settings["lora_target_modules"]
+        lora_config = LoraConfig(
+            r=settings["lora_rank"], lora_alpha=settings["lora_alpha"],
+            lora_dropout=settings["lora_dropout"], target_modules=targets, bias="none",
+        )
+        decoder = inject_adapter_in_model(lora_config, model.model)
+        adapters = torch.nn.ModuleDict()
+        for i, layer in enumerate(decoder.layers):
+            for name in targets:
+                projection = getattr(layer.self_attn, name)
+                adapters[f"layer_{i}_{name}"] = torch.nn.ModuleDict({
+                    "lora_A": projection.lora_A["default"], "lora_B": projection.lora_B["default"],
+                })
+        # Register the same adapter modules for optimizer and adapter-only checkpointing.
+        self.trainable_module = adapters.float()
+        self.set_training(False)
+
+    def set_training(self, training):
+        self.model.eval()
+        self.model.model.train(training)
+        self.trainable_module.train(training)
+
+
+def load_checkpoint_with_hash(path):
+    with Path(path).open("rb") as file:
+        sha256 = hashlib.file_digest(file, "sha256").hexdigest()
+        file.seek(0)
+        return torch.load(file, map_location="cpu", weights_only=True), sha256
+
+
 def load_qwen_vl(settings, device):
     variant = settings["model_variant"]
     use_projector_checkpoint = variant in (
@@ -187,11 +231,11 @@ def load_qwen_vl(settings, device):
         "qwen_vl_cgmf_self_attention_warmstart_projector",
     )
     if use_projector_checkpoint:
-        with Path(settings["projector_checkpoint"]).open("rb") as file:
-            settings["projector_sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
-            file.seek(0)
-            projector_checkpoint = torch.load(file, map_location="cpu", weights_only=True)
+        projector_checkpoint, settings["projector_sha256"] = load_checkpoint_with_hash(settings["projector_checkpoint"])
         settings.update({name: projector_checkpoint[name] for name in QwenVLBackbone.checkpoint_fields})
+    elif variant == "qwen_vl_cgmf_warmstart_projector_lora":
+        cgmf_checkpoint, settings["cgmf_source_sha256"] = load_checkpoint_with_hash(settings["cgmf_checkpoint"])
+        settings.update({name: cgmf_checkpoint[name] for name in QwenVLCGMF.checkpoint_fields})
 
     model_id = settings["model_id"]
     revision = settings["model_revision"]
@@ -212,4 +256,8 @@ def load_qwen_vl(settings, device):
     spatial_encoder = load_vggt_encoder(settings, device, dtype)
     if variant == "qwen_vl_cgmf_frozen_projector":
         return QwenVLFrozenProjectorCGMF(model, processor, spatial_encoder, device, settings)
+    if variant == "qwen_vl_cgmf_warmstart_projector_lora":
+        return QwenVLCGMFLoRA(
+            model, processor, spatial_encoder, device, settings, cgmf_checkpoint["qwen_cgmf_warmstart_projector"],
+        )
     return QwenVLCGMF(model, processor, spatial_encoder, device, settings)
