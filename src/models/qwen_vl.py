@@ -63,14 +63,59 @@ class QwenVLBackbone:
         return self.inputs.tokenizer.decode(tokens[0, input_ids.size(1):], skip_special_tokens=True).strip()
 
 
-class QwenVLCGMF(QwenVLBackbone):
+class TrainableQwenVL(QwenVLBackbone):
+    """Share answer-token supervision and training modes across Qwen variants."""
+
+    def __init__(self, model, processor, device, settings):
+        super().__init__(model, processor, device)
+        self.gradient_checkpointing = settings["gradient_checkpointing"]
+        if self.gradient_checkpointing:
+            model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    def set_training(self, training):
+        self.model.eval()
+        self.model.model.train(training and self.gradient_checkpointing)
+        self.trainable_module.train(training)
+
+    def load_training_video(self, path, frames):
+        return self.load_video(path, frames)
+
+    def loss_sum(self, video, input_ids, labels):
+        grid = video[1]
+        ids = input_ids.to(self.device)
+        repeats = self.inputs.token_repeats(ids, grid)
+        ids = ids.repeat_interleave(repeats).unsqueeze(0)
+        labels = labels.to(self.device).repeat_interleave(repeats)
+        with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.fp16):
+            embeddings = self.model.embed_images(ids, self.extract_feature(video))
+            positions, _ = self.model.get_rope_index(ids, image_grid_thw=grid)
+            hidden = self.model.model(
+                inputs_embeds=embeddings, position_ids=positions, use_cache=False, return_dict=True,
+            ).last_hidden_state
+            supervised = labels[1:].ne(-100)
+            logits = self.model.lm_head(hidden[0, :-1][supervised])
+        return F.cross_entropy(logits.float(), labels[1:][supervised], reduction="sum")
+
+
+class QwenVLProjector(TrainableQwenVL):
+    checkpoint_key = "qwen_projector"
+    checkpoint_fields = TrainableQwenVL.checkpoint_fields + ("model_variant",)
+
+    def __init__(self, model, processor, device, settings):
+        super().__init__(model, processor, device, settings)
+        # Keep trainable weights in FP32 for autocast and GradScaler.
+        self.trainable_module = model.visual.merger.float().requires_grad_(True)
+        self.set_training(False)
+
+
+class QwenVLCGMF(TrainableQwenVL):
     checkpoint_key = "qwen_cgmf"
     checkpoint_fields = QwenVLBackbone.checkpoint_fields + (
         "vggt_model_id", "vggt_revision", "vggt_image_size", "cgmf_head_dim", "cgmf_dropout",
     )
 
     def __init__(self, model, processor, spatial_encoder, device, settings):
-        super().__init__(model, processor, device)
+        super().__init__(model, processor, device, settings)
         self.spatial_encoder = spatial_encoder
         self.spatial_image_size = settings["vggt_image_size"]
         visual_dim = model.config.vision_config.hidden_size
@@ -94,23 +139,12 @@ class QwenVLCGMF(QwenVLBackbone):
                 self.trainable_module["post_fusion"] = self.post_fusion
                 self.checkpoint_key = "qwen_cgmf_projector_self_attention"
                 self.checkpoint_fields += ("post_fusion_attention_heads", "post_fusion_alpha_init")
-        self.gradient_checkpointing = settings["gradient_checkpointing"]
-        if self.gradient_checkpointing:
-            model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         self.set_training(False)
-
-    def set_training(self, training):
-        self.model.eval()
-        self.model.model.train(training and self.gradient_checkpointing)
-        self.trainable_module.train(training)
 
     def preprocess(self, images):
         pixels, grid = super().preprocess(images)
         geometry = vggt_pixels(images, self.spatial_image_size, self.spatial_encoder.patch_size)
         return pixels, grid, geometry
-
-    def load_training_video(self, path, frames):
-        return self.load_video(path, frames)
 
     def extract_feature(self, video):
         pixels, grid, geometry = video
@@ -127,22 +161,6 @@ class QwenVLCGMF(QwenVLBackbone):
         with self.model.visual.merger.register_forward_pre_hook(fuse_before_merger):
             return self.model.visual(pixels, grid_thw=grid)
 
-    def loss_sum(self, video, input_ids, labels):
-        grid = video[1]
-        ids = input_ids.to(self.device)
-        repeats = self.inputs.token_repeats(ids, grid)
-        ids = ids.repeat_interleave(repeats).unsqueeze(0)
-        labels = labels.to(self.device).repeat_interleave(repeats)
-        with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.fp16):
-            embeddings = self.model.embed_images(ids, self.extract_feature(video))
-            positions, _ = self.model.get_rope_index(ids, image_grid_thw=grid)
-            hidden = self.model.model(
-                inputs_embeds=embeddings, position_ids=positions, use_cache=False, return_dict=True,
-            ).last_hidden_state
-            supervised = labels[1:].ne(-100)
-            logits = self.model.lm_head(hidden[0, :-1][supervised])
-        return F.cross_entropy(logits.float(), labels[1:][supervised], reduction="sum")
-
 
 def load_qwen_vl(settings, device):
     model_id = settings["model_id"]
@@ -155,7 +173,10 @@ def load_qwen_vl(settings, device):
     model = QwenWithImageFeatures.from_pretrained(
         model_id, revision=revision, torch_dtype=dtype, attn_implementation="sdpa",
     ).to(device)
-    if settings["model_variant"] == "qwen_vl_pretrained":
+    variant = settings["model_variant"]
+    if variant == "qwen_vl_pretrained":
         return QwenVLBackbone(model, processor, device)
+    if variant == "qwen_vl_projector":
+        return QwenVLProjector(model, processor, device, settings)
     spatial_encoder = load_vggt_encoder(settings, device, dtype)
     return QwenVLCGMF(model, processor, spatial_encoder, device, settings)
