@@ -1,0 +1,25 @@
+model_variant: qwen_vl_lora
+model_id: Qwen/Qwen2.5-VL-3B-Instruct
+model_revision: 66285546d2b821cf421d4f5eb2576359d3770cd3
+frames: 4
+min_pixels: 3136
+max_pixels: 153664
+lora_rank: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules: [q_proj, v_proj]
+dataset_revision: 5d9f0cd60645518ec81dc5ff77f87b3979922af2
+annotations: data/vsi/vsi_train_10k.jsonl
+video_root: data/vsi/videos
+output_dir: outputs/qwen_vl_lora
+train_examples: 2000
+val_examples: 0
+val_scene_fraction: 0.1
+seed: 42
+epochs: 1
+grad_accum: 8
+learning_rate: 0.0001
+weight_decay: 0.01
+save_every: 25
+validate_every: 0
+gradient_checkpointing: true

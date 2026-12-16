@@ -69,6 +69,8 @@ class QwenVLBackbone:
 class TrainableQwenVL(QwenVLBackbone):
     """Share answer-token supervision and training modes across Qwen variants."""
 
+    decoder_training_mode = False
+
     def __init__(self, model, processor, device, settings):
         super().__init__(model, processor, device)
         self.gradient_checkpointing = settings["gradient_checkpointing"]
@@ -77,7 +79,7 @@ class TrainableQwenVL(QwenVLBackbone):
 
     def set_training(self, training):
         self.model.eval()
-        self.model.model.train(training and self.gradient_checkpointing)
+        self.model.model.train(training and (self.gradient_checkpointing or self.decoder_training_mode))
         self.trainable_module.train(training)
 
     def load_training_video(self, path, frames):
@@ -110,6 +112,40 @@ class QwenVLProjector(TrainableQwenVL):
         self.trainable_module = model.visual.merger.float().requires_grad_(True)
         if settings["model_variant"] == "qwen_vl_projector_warmstart":
             self.checkpoint_fields += ("projector_sha256",)
+        self.set_training(False)
+
+
+LORA_CHECKPOINT_FIELDS = ("lora_rank", "lora_alpha", "lora_dropout", "lora_target_modules")
+
+
+def attach_decoder_lora(model, settings):
+    from peft import LoraConfig, inject_adapter_in_model
+
+    targets = settings["lora_target_modules"]
+    lora_config = LoraConfig(
+        r=settings["lora_rank"], lora_alpha=settings["lora_alpha"],
+        lora_dropout=settings["lora_dropout"], target_modules=targets, bias="none",
+    )
+    decoder = inject_adapter_in_model(lora_config, model.model)
+    adapters = torch.nn.ModuleDict()
+    for i, layer in enumerate(decoder.layers):
+        for name in targets:
+            projection = getattr(layer.self_attn, name)
+            adapters[f"layer_{i}_{name}"] = torch.nn.ModuleDict({
+                "lora_A": projection.lora_A["default"], "lora_B": projection.lora_B["default"],
+            })
+    # Register the same adapter modules for the optimizer and checkpoint export.
+    return adapters.float()
+
+
+class QwenVLLoRA(TrainableQwenVL):
+    checkpoint_key = "qwen_lora"
+    checkpoint_fields = TrainableQwenVL.checkpoint_fields + ("model_variant",) + LORA_CHECKPOINT_FIELDS
+    decoder_training_mode = True
+
+    def __init__(self, model, processor, device, settings):
+        super().__init__(model, processor, device, settings)
+        self.trainable_module = attach_decoder_lora(model, settings)
         self.set_training(False)
 
 
@@ -180,39 +216,16 @@ class QwenVLFrozenProjectorCGMF(QwenVLCGMF):
 
 class QwenVLCGMFLoRA(QwenVLCGMF):
     checkpoint_key = "qwen_cgmf_warmstart_projector_lora"
-    checkpoint_fields = QwenVLCGMF.checkpoint_fields + (
-        "model_variant", "cgmf_source_sha256", "lora_rank", "lora_alpha", "lora_dropout", "lora_target_modules",
-    )
+    checkpoint_fields = QwenVLCGMF.checkpoint_fields + ("model_variant", "cgmf_source_sha256") + LORA_CHECKPOINT_FIELDS
+    decoder_training_mode = True
 
     def __init__(self, model, processor, spatial_encoder, device, settings, fusion_weights):
-        from peft import LoraConfig, inject_adapter_in_model
-
         super().__init__(model, processor, spatial_encoder, device, settings)
         vision_modules = torch.nn.ModuleDict({"cgmf": self.fusion, "projector": model.visual.merger.float()})
         vision_modules.load_state_dict(fusion_weights)
         vision_modules.requires_grad_(False).eval()
-
-        targets = settings["lora_target_modules"]
-        lora_config = LoraConfig(
-            r=settings["lora_rank"], lora_alpha=settings["lora_alpha"],
-            lora_dropout=settings["lora_dropout"], target_modules=targets, bias="none",
-        )
-        decoder = inject_adapter_in_model(lora_config, model.model)
-        adapters = torch.nn.ModuleDict()
-        for i, layer in enumerate(decoder.layers):
-            for name in targets:
-                projection = getattr(layer.self_attn, name)
-                adapters[f"layer_{i}_{name}"] = torch.nn.ModuleDict({
-                    "lora_A": projection.lora_A["default"], "lora_B": projection.lora_B["default"],
-                })
-        # Register the same adapter modules for optimizer and adapter-only checkpointing.
-        self.trainable_module = adapters.float()
+        self.trainable_module = attach_decoder_lora(model, settings)
         self.set_training(False)
-
-    def set_training(self, training):
-        self.model.eval()
-        self.model.model.train(training)
-        self.trainable_module.train(training)
 
 
 def load_checkpoint_with_hash(path):
@@ -251,6 +264,8 @@ def load_qwen_vl(settings, device):
         model.visual.merger.float().load_state_dict(projector_checkpoint[QwenVLProjector.checkpoint_key])
     if variant == "qwen_vl_pretrained":
         return QwenVLBackbone(model, processor, device)
+    if variant == "qwen_vl_lora":
+        return QwenVLLoRA(model, processor, device, settings)
     if variant in ("qwen_vl_projector", "qwen_vl_projector_warmstart"):
         return QwenVLProjector(model, processor, device, settings)
     spatial_encoder = load_vggt_encoder(settings, device, dtype)
